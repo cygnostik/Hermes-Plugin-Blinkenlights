@@ -24,9 +24,13 @@ For a manual installation, copy the complete package to `$HERMES_HOME/plugins/bl
 
 Preferences are stored through plugin-scoped `ctx.storage`. The pane initially docks to the right of the workspace and can be moved using Hermes layout controls.
 
+Use **Blinkenbar: Override focused profile label** in the command palette to edit the label for one connection and profile. Save an empty label to restore the automatic name. If you switch sessions while editing, reopen the editor to save a label.
+
 The roster holds up to 18 entries, protecting the focused primary entity during eviction. Completed children remain briefly before leaving. Late progress does not revive a known completed child; an explicit new start can reopen it. Housekeeping broadcasts do not count as activity. On disconnect, live activity becomes unverified until a fresh event arrives. When Hermes supplies connection ownership, events from other connections are excluded; child identities are separated by profile.
 
-The canvas paints at roughly eight frames per second while visible. Metrics are requested every two seconds only when the pane is visible and the gateway is connected. **RETRY** retries the metrics request without reconnecting or restarting Hermes. Missing or failed measurements display `--`, distinct from measured zero.
+Older single-gateway hosts without connection or focus selectors can still show their active session and metrics. They ignore tagged events, skip profile lookups and never load or save connection labels. A missing ID on a host with a connection selector pauses the stream until the connection resolves.
+
+The canvas paints at roughly eight frames per second while visible. Metrics are requested every two seconds only when the pane is visible and the gateway is connected. On hosts that report a focused owner, polling pauses until that owner belongs to the selected connection. **RETRY** retries the metrics request without reconnecting or restarting Hermes. Missing or failed measurements display `--`, distinct from measured zero. On the first request, CPU and disk rates display `--` and telemetry reports degraded until the next valid sample.
 
 ## Data and privacy
 

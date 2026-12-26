@@ -1,7 +1,7 @@
 manifest_version: 1
 name: blinkenbar
-version: "0.9.0-pre.3"
-description: Local system and agent-activity telemetry for the Hermes Desktop Blinkenbar pane
+version: "0.9.0-pre.4"
+description: "Watch your agents and CPU light up a tiny ’90s supercomputer."
 author: "Chris M.; ProDyn.ai / Promethean Dynamic; chrism@promethean-dynamic.com"
 license: MIT
 tags:

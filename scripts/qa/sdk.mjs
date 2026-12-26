@@ -15,6 +15,7 @@ export const host = {
   state: {
     activeSessionId: atom('qa-session-a'), focusedSessionId: atom('qa-session-a'),
     focusedSessionProfile: atom('default'), focusedUsage: atom(null),
+    focusedSessionOwner: atom({ connectionId: 'local', profile: 'default' }), gatewayProfile: atom('default'),
     profile: atom('default'), model: atom(''), gateway: atom('open'), connectionId: atom('local'),
     busy: atom(false), awaitingResponse: atom(false), busyBySession: atom({})
   },

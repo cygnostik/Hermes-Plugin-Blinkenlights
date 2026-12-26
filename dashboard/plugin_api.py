@@ -18,15 +18,9 @@ from fastapi import APIRouter
 
 router = APIRouter()
 _lock = threading.Lock()
-_last_at = time.monotonic()
-try:
-    _last_io = psutil.disk_io_counters()
-except Exception:  # telemetry must not prevent plugin import
-    _last_io = None
-try:
-    psutil.cpu_percent(interval=None)
-except Exception:  # the first endpoint sample will report degradation
-    pass
+_last_at = 0.0
+_last_io = None
+_cpu_ready = False
 
 LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
 
@@ -124,29 +118,34 @@ class _NvmlProbe:
         }
 
 
-_nvml = _NvmlProbe()
+_nvml: _NvmlProbe | None = None
 
 
 def _disk_sample(now: float) -> dict[str, float | int]:
     global _last_at, _last_io
-    current = psutil.disk_io_counters()
-    elapsed = max(0.05, now - _last_at)
-    if current is None or _last_io is None:
-        _last_at, _last_io = now, current
-        return {"activity": 0.0, "read_bps": 0, "write_bps": 0}
+    previous, elapsed = _last_io, now - _last_at
+    # Discard the old baseline even if the counter probe raises.
+    _last_at, _last_io = now, None
+    current = _last_io = psutil.disk_io_counters()
+    if current is None or previous is None or elapsed <= 0:
+        raise ValueError("No disk measurement interval")
 
-    read_bps = max(0.0, float(current.read_bytes - _last_io.read_bytes) / elapsed)
-    write_bps = max(0.0, float(current.write_bytes - _last_io.write_bytes) / elapsed)
-    busy_now = getattr(current, "busy_time", 0)
-    busy_then = getattr(_last_io, "busy_time", 0)
-    busy_pct = max(0.0, float(busy_now - busy_then) / (elapsed * 10.0))
+    read_bps = (current.read_bytes - previous.read_bytes) / elapsed
+    write_bps = (current.write_bytes - previous.write_bytes) / elapsed
+    if read_bps < 0 or write_bps < 0:
+        raise ValueError("Disk byte counters reset")
+    busy_now = getattr(current, "busy_time", None)
+    busy_then = getattr(previous, "busy_time", None)
 
     # Some Windows drivers do not expose busy_time. A deliberately conservative
     # byte-rate fallback gives movement without pretending throughput is usage.
-    if busy_pct <= 0.0 and read_bps + write_bps > 0.0:
-        busy_pct = min(100.0, math.sqrt((read_bps + write_bps) / 500_000_000.0) * 100.0)
+    if busy_now is None or busy_then is None:
+        busy_pct = math.sqrt((read_bps + write_bps) / 500_000_000.0) * 100.0
+    else:
+        busy_pct = (busy_now - busy_then) / (elapsed * 10.0)
+    if not math.isfinite(busy_pct) or busy_pct < 0:
+        raise ValueError("Invalid disk activity interval")
 
-    _last_at, _last_io = now, current
     return {
         "activity": round(min(100.0, busy_pct), 1),
         "read_bps": round(read_bps),
@@ -154,19 +153,34 @@ def _disk_sample(now: float) -> dict[str, float | int]:
     }
 
 
+def _percent(value: float) -> float:
+    if not 0 <= value <= 100:
+        raise ValueError("Invalid percentage")
+    return round(float(value), 1)
+
+
 @router.get("/metrics")
 async def metrics():
+    global _cpu_ready, _nvml
     with _lock:
         now = time.monotonic()
         errors: list[str] = []
         try:
-            cpu = round(float(psutil.cpu_percent(interval=None)), 1)
+            cpu = _percent(psutil.cpu_percent(interval=None))
+            if not _cpu_ready:
+                # psutil's nonblocking CPU rate needs two samples on this host.
+                _cpu_ready = True
+                cpu = 0.0
+                errors.append("cpu")
         except Exception:
+            _cpu_ready = False
             cpu = 0.0
             errors.append("cpu")
         try:
             memory_sample = psutil.virtual_memory()
-            memory = round(float(memory_sample.percent), 1)
+            memory = _percent(memory_sample.percent)
+            if not 0 <= memory_sample.used <= memory_sample.total or not math.isfinite(memory_sample.total):
+                raise ValueError("Invalid memory counters")
             memory_used_gb = round(float(memory_sample.used) / 1073741824.0, 2)
             memory_total_gb = round(float(memory_sample.total) / 1073741824.0, 2)
         except Exception:
@@ -180,6 +194,8 @@ async def metrics():
             disk = {"activity": 0.0, "read_bps": 0, "write_bps": 0}
             errors.append("io")
         try:
+            if _nvml is None:
+                _nvml = _NvmlProbe()
             gpu = _nvml.sample()
         except Exception:
             gpu = _unavailable_gpu("GPU telemetry unavailable")

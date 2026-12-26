@@ -25,7 +25,7 @@ const safe = (value, limit = 72) =>
   typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, limit) : ''
 
 const clamp = (value, min = 0, max = 1) => Math.max(min, Math.min(max, Number(value) || 0))
-const shortId = value => safe(value, 20).slice(-6).toUpperCase() || 'LOCAL'
+const shortId = value => safe(value).slice(-6).toUpperCase() || 'LOCAL'
 
 function classifyTool(name) {
   const value = safe(name).toLowerCase()
@@ -50,8 +50,20 @@ function mutate(mutator) {
   $mesh.set(next)
 }
 
-// A null registry id is the SDK's local-primary path; absent atoms are legacy.
-const currentConnection = () => host.state.connectionId?.get() || (host.state.connectionId ? 'local' : '')
+function currentConnection() {
+  const id = host.state.connectionId?.get()
+  if (typeof id === 'string' && id.trim()) return id
+  // Older hosts could omit the local registry ID. Require a positive local owner.
+  return id === null && host.state.focusedSessionOwner?.get()?.connectionId === 'local' ? 'local' : ''
+}
+// Pre-registry SDKs expose a single active stream. A registry in transition
+// (or an incomplete modern focus context) must never enter this fallback.
+function singleStreamHost() {
+  const state = host.state
+  return !state.connectionId && !state.focusedSessionOwner && !state.focusedSessionId
+    && !state.focusedSessionProfile && !state.gatewayProfile && Boolean(state.activeSessionId)
+}
+const gatewayProfile = () => host.state.gatewayProfile || host.state.profile
 const identityKey = (connectionId, profile) => JSON.stringify([connectionId, profile || 'default'])
 const identityLabel = value => safe(value, 20).toUpperCase()
 
@@ -63,7 +75,9 @@ function focusedContext() {
     connectionId,
     sessionId: safe((state.focusedSessionId || state.activeSessionId).get()) || 'draft',
     profile: safe(owner?.profile) || safe((state.focusedSessionProfile || state.profile).get()) || 'default',
-    resolved: !state.focusedSessionOwner || Boolean(owner && owner.connectionId === connectionId)
+    resolved: singleStreamHost() || Boolean(connectionId && (state.focusedSessionOwner
+      ? owner?.connectionId === connectionId
+      : !state.focusedSessionId && !state.focusedSessionProfile))
   }
 }
 
@@ -80,12 +94,54 @@ function relabelMains(state) {
 
 function displayName({ isMain, profile, connectionId = currentConnection(), subId, index }) {
   if (isMain) {
+    if (!connectionId) return identityLabel(!profile || profile === 'default' ? 'Hermes' : profile)
     const key = identityKey(connectionId, profile)
     const identity = $identity.get()
     return identityLabel(identity.overrides[key]) || identity.names.get(key)
       || identityLabel(!profile || profile === 'default' ? 'Hermes' : profile)
   }
   return `SUB·${shortId(subId || String(index + 1))}`
+}
+
+let labelDialog = null
+
+// Some desktop renderers disable native prompt dialogs.
+function openLabelDialog(profile, initial, save) {
+  labelDialog?.remove()
+  const dialog = document.createElement('dialog')
+  labelDialog = dialog
+  dialog.setAttribute('aria-label', 'Blinkenbar label')
+  dialog.style.cssText = 'margin:auto;padding:16px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:var(--ui-bg-card);color:var(--ui-text-primary)'
+  const form = document.createElement('form')
+  const label = document.createElement('label')
+  label.textContent = `Blinkenbar label for ${profile} (blank restores automatic)`
+  const input = document.createElement('input')
+  input.style.cssText = 'display:block;width:100%;margin:12px 0;padding:6px;background:var(--ui-bg-editor)'
+  input.maxLength = 20
+  input.value = initial
+  label.append(input)
+  const submit = document.createElement('button')
+  submit.textContent = 'Save'
+  submit.style.cssText = 'margin-right:16px;color:var(--ui-accent);cursor:pointer'
+  const cancel = document.createElement('button')
+  cancel.type = 'button'
+  cancel.textContent = 'Cancel'
+  cancel.style.cursor = 'pointer'
+  cancel.onclick = () => dialog.close()
+  form.onsubmit = event => {
+    event.preventDefault()
+    dialog.close()
+    save(input.value)
+  }
+  dialog.onclose = () => {
+    dialog.remove()
+    if (labelDialog === dialog) labelDialog = null
+  }
+  form.append(label, submit, cancel)
+  dialog.append(form)
+  document.body.append(dialog)
+  dialog.showModal()
+  input.select()
 }
 
 function configureIdentity(ctx) {
@@ -95,17 +151,22 @@ function configureIdentity(ctx) {
     return
   }
   const key = identityKey(focus.connectionId, focus.profile)
-  const current = $identity.get()
-  const requested = globalThis.prompt?.(`Blinkenbar label for ${focus.profile} (blank restores automatic)`, current.overrides[key] || '')
-  if (requested == null) return
-  const label = identityLabel(requested)
-  const overrides = { ...current.overrides }
-  if (label) overrides[key] = label
-  else delete overrides[key]
-  ctx.storage.set('agentLabelsV2', overrides)
-  $identity.set({ ...current, overrides })
-  mutate(relabelMains)
-  host.notify({ kind: 'success', message: label ? `Blinkenbar label for ${focus.profile} set to ${label}.` : `Blinkenbar automatic label restored for ${focus.profile}.` })
+  openLabelDialog(focus.profile, $identity.get().overrides[key] || '', requested => {
+    const owner = focusedContext()
+    if (!owner.resolved || owner.sessionId !== focus.sessionId || key !== identityKey(owner.connectionId, owner.profile)) {
+      host.notify({ kind: 'info', message: 'The focused agent changed. Reopen the label editor to try again.' })
+      return
+    }
+    const current = $identity.get()
+    const label = identityLabel(requested)
+    const overrides = { ...current.overrides }
+    if (label) overrides[key] = label
+    else delete overrides[key]
+    ctx.storage.set('agentLabelsV2', overrides)
+    $identity.set({ ...current, overrides })
+    mutate(relabelMains)
+    host.notify({ kind: 'success', message: label ? `Blinkenbar label for ${focus.profile} set to ${label}.` : `Blinkenbar automatic label restored for ${focus.profile}.` })
+  })
 }
 
 function boundEntities(state, retainedId = '') {
@@ -157,14 +218,21 @@ function ensureMain(sessionId, profile = 'default') {
       state.entities = state.entities.filter(entity => !(entity.isMain && entity.profile === profile && entity.sessionId === 'draft'))
     }
     const id = `main:${profile || 'default'}:${sid}`
-    const entity = ensureEntity(state, id, { isMain: true, profile, sessionId: sid })
+    ensureEntity(state, id, { isMain: true, profile, sessionId: sid })
     relabelMains(state)
-    entity.lastSeen = Date.now()
   })
 }
 
-function eventSession(event, payload) {
-  return safe(event?.session_id) || safe(payload?.session_id) || safe(host.state.activeSessionId.get()) || 'draft'
+function markUnverified(entity, now) {
+  if (!['active', 'waiting', 'queued'].includes(entity.status)) return
+  entity.status = 'unknown'; entity.activity = 'idle'; entity.tool = ''; entity.pulse = 0
+  if (!entity.isMain) entity.expiresAt = now + RETAIN_DONE_MS
+}
+
+function completionStatus(value) {
+  const status = safe(value).toLowerCase()
+  if (status === 'interrupted') return 'interrupted'
+  return /error|fail|timeout/.test(status) ? 'error' : 'done'
 }
 
 // The wildcard stream includes housekeeping and secondary-connection traffic.
@@ -175,20 +243,35 @@ const ACTIVITY_EVENTS = new Set([
   'tool.generating', 'tool.start', 'tool.progress', 'tool.complete',
   'subagent.start', 'subagent.spawn_requested', 'subagent.progress', 'subagent.text',
   'subagent.thinking', 'subagent.tool', 'subagent.complete',
-  'approval.request', 'approval.pending', 'sudo.request', 'clarify.request', 'secret.request'
+  'approval.request', 'approval.pending', 'sudo.request', 'clarify.request', 'secret.request',
+  'approval.cancelled', 'session.reclaimed'
 ])
 
 function ingest(event) {
   if (!event || !ACTIVITY_EVENTS.has(event.type) || host.state.gateway.get() !== 'open') return
   const connectionId = currentConnection()
-  if (event.connectionId && connectionId && event.connectionId !== connectionId) return
+  if (!connectionId && !singleStreamHost()) return
+  if (event.connectionId && event.connectionId !== connectionId) return
   const payload = event.payload && typeof event.payload === 'object' ? event.payload : {}
   const type = event.type
   const now = Date.now()
-  const profile = safe(event.profile) || safe(host.state.profile.get()) || 'default'
-  const sid = eventSession(event, payload)
+  const profile = safe(event.profile) || safe(gatewayProfile().get()) || 'default'
+  const sessionId = safe(event.session_id) || safe(payload.session_id)
+  if (type === 'session.reclaimed' || type === 'approval.cancelled') {
+    if (!sessionId) return
+    mutate(state => {
+      for (const entity of state.entities) {
+        if (entity.sessionId !== sessionId || entity.profile !== profile) continue
+        if (type === 'approval.cancelled' && (entity.status !== 'waiting' || entity.waitingFor !== 'approval')) continue
+        markUnverified(entity, now)
+      }
+    })
+    return
+  }
+  const sid = sessionId || safe(host.state.activeSessionId.get()) || 'draft'
   const isChild = type.startsWith('subagent.')
-  const subId = safe(payload.subagent_id) || safe(payload.child_session_id) || `task-${payload.task_index ?? 0}`
+  const taskIndex = Number.isSafeInteger(payload.task_index) ? payload.task_index : 0
+  const subId = safe(payload.subagent_id) || safe(payload.child_session_id) || `${safe(payload.delegation_id) || 'task'}-${taskIndex}`
   const parentSubId = safe(payload.parent_id)
   const id = isChild ? `sub:${profile}:${sid}:${subId}` : `main:${profile}:${sid}`
   const parentId = isChild
@@ -197,28 +280,30 @@ function ingest(event) {
       : `main:${profile}:${sid}`
     : ''
 
+  const starts = type === 'subagent.start' || type === 'subagent.spawn_requested'
+  if (isChild && !starts && terminalChildren.has(id)) return
   mutate(state => {
+    const existing = state.entities.find(item => item.id === id)
+    const terminal = isChild && ['done', 'error', 'interrupted'].includes(existing?.status)
+    if (terminal && !starts) return
+    if (starts) terminalChildren.delete(id)
     state.eventCount += 1
     state.lastEventAt = now
-    const terminalKey = `${profile}:${id}`
-    const existing = state.entities.find(item => item.id === id)
-    if (isChild) {
-      const starts = type === 'subagent.start' || type === 'subagent.spawn_requested'
-      if (starts) terminalChildren.delete(terminalKey)
-      else if (terminalChildren.has(terminalKey) || existing?.status === 'done' || existing?.status === 'error') return
-    }
     const entity = ensureEntity(state, id, {
-      depth: isChild ? Number(payload.depth || 1) : 0,
+      depth: isChild ? 1 : 0,
       isMain: !isChild,
       parentId,
       profile,
       sessionId: sid,
-      subId
+      subId: isChild ? subId : ''
     })
     entity.lastSeen = now
     entity.expiresAt = 0
-    entity.parentId = parentId || entity.parentId
-    entity.depth = isChild ? Math.max(1, Number(payload.depth || entity.depth || 1)) : 0
+    if (isChild) {
+      if (parentSubId || terminal) entity.parentId = parentId
+      if (Number.isSafeInteger(payload.depth) && payload.depth > 0) entity.depth = payload.depth
+      else if (terminal) entity.depth = 1
+    }
 
     entity.pulseAt = now
     entity.pulse = Math.min(1, entity.pulse + 0.46)
@@ -234,16 +319,22 @@ function ingest(event) {
       entity.activity = classifyTool(entity.tool); entity.pulse = 1
     } else if (type === 'tool.complete') {
       entity.status = 'active'; entity.activity = 'thinking'; entity.tool = ''
-    } else if (type === 'message.complete') {
-      const failed = /error|fail/.test(safe(payload.status).toLowerCase())
-      entity.status = failed ? 'error' : 'done'; entity.activity = failed ? 'waiting' : 'done'
+    } else if (type === 'message.complete' || type === 'subagent.complete') {
+      entity.status = completionStatus(payload.status)
+      entity.activity = entity.status === 'error' ? 'waiting' : entity.status
       entity.pulse = 1
       entity.tool = ''
+      if (isChild) {
+        entity.expiresAt = now + RETAIN_DONE_MS
+        terminalChildren.add(id)
+        if (terminalChildren.size > MAX_ENTITIES * 8) terminalChildren.delete(terminalChildren.values().next().value)
+      }
     } else if (type === 'error') {
       entity.status = 'error'; entity.activity = 'waiting'; entity.pulse = 1
       entity.tool = ''
     } else if (/^(clarify|approval|sudo|secret)\.request$/.test(type) || type === 'approval.pending') {
       entity.status = 'waiting'; entity.activity = 'waiting'; entity.pulse = 1
+      entity.waitingFor = type.split('.')[0]
     } else if (type === 'subagent.spawn_requested') {
       entity.status = 'queued'; entity.activity = 'planning'; entity.pulse = 0.72
     } else if (type === 'subagent.start') {
@@ -256,14 +347,6 @@ function ingest(event) {
     } else if (type === 'subagent.progress' || type === 'subagent.text') {
       entity.status = 'active'
       if (entity.activity === 'idle') entity.activity = 'working'
-    } else if (type === 'subagent.complete') {
-      const failed = /error|fail/.test(safe(payload.status).toLowerCase())
-      entity.status = failed ? 'error' : 'done'; entity.activity = failed ? 'waiting' : 'done'
-      entity.pulse = 1
-      entity.expiresAt = now + RETAIN_DONE_MS
-      terminalChildren.add(terminalKey)
-      if (terminalChildren.size > MAX_ENTITIES * 8) terminalChildren.delete(terminalChildren.values().next().value)
-      entity.tool = ''
     }
     boundEntities(state)
   })
@@ -291,10 +374,10 @@ function orderedEntities(state) {
 
 function parseColor(value) {
   const raw = String(value || '').trim()
-  const values = raw.match(/-?[\d.]+/g)
+  const normalized = /^color\(\s*(?:srgb|display-p3)\b/i.exec(raw)
+  const values = raw.slice(normalized?.[0].length || 0).match(/-?[\d.]+/g)
   if (!values || values.length < 3) return [128, 128, 128]
   const channels = values.slice(0, 3).map(Number)
-  const normalized = /^color\(\s*(?:srgb|display-p3)\b/i.test(raw)
   return channels.map(channel => clamp(normalized ? channel * 255 : channel, 0, 255))
 }
 
@@ -520,6 +603,7 @@ function allocateBanks(entities, rowsAvailable, systemRows) {
 }
 
 function measurement(metrics, resource, value) {
+  if (metrics?.errors != null && !Array.isArray(metrics.errors)) return null
   if (!metrics || metrics.errors?.includes(resource) || (metrics.ok === false && !metrics.degraded)) return null
   if (resource === 'gpu' && metrics.gpu?.available !== true) return null
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
@@ -777,8 +861,9 @@ function BlinkenPane({ ctx }) {
   const gateway = useValue(host.state.gateway)
   const profile = useValue(host.state.profile)
   const epoch = useValue($telemetryEpoch)
-  const connectionId = host.state.connectionId?.get() || 'legacy'
-  const polling = intersecting && documentVisible && gateway === 'open'
+  const connectionId = currentConnection() || 'legacy'
+  const connected = gateway === 'open' && focusedContext().resolved
+  const polling = intersecting && documentVisible && connected
   useEffect(() => {
     const observer = new IntersectionObserver(entries => setIntersecting(entries.some(entry => entry.isIntersecting)))
     if (paneRef.current) observer.observe(paneRef.current)
@@ -789,14 +874,18 @@ function BlinkenPane({ ctx }) {
   }, [])
   const metricsQuery = useQuery({
     queryKey: [ID, 'metrics', connectionId, profile, epoch],
-    queryFn: () => ctx.rest('/metrics', { timeoutMs: 1500 }),
+    queryFn: () => {
+      // A queued refetch can run after the host reroutes REST but before React renders.
+      if (!polling || epoch !== $telemetryEpoch.get() || document.visibilityState !== 'visible') return null
+      return ctx.rest('/metrics', { timeoutMs: 1500 })
+    },
     enabled: polling,
     refetchInterval: polling ? 2000 : false,
     refetchIntervalInBackground: false,
-    retry: 1
+    retry: false
   })
-  const metrics = gateway === 'open' && !metricsQuery.error && !metricsQuery.isPending ? metricsQuery.data || null : null
-  const telemetryStatus = gateway !== 'open' || metricsQuery.error ? 'TELEMETRY OFFLINE'
+  const metrics = connected && !metricsQuery.error && !metricsQuery.isPending ? metricsQuery.data || null : null
+  const telemetryStatus = !connected || metricsQuery.error ? 'TELEMETRY OFFLINE'
     : !metrics ? 'TELEMETRY PENDING'
       : metrics.degraded || metrics.ok === false ? 'TELEMETRY DEGRADED' : 'PASSIVE TELEMETRY'
 
@@ -830,7 +919,7 @@ function BlinkenPane({ ctx }) {
               })
             ]
           }),
-          metricsQuery.error ? jsx(TinyControl, { label: 'RETRY', title: 'Retry telemetry query', onClick: retryTelemetry }) : null,
+          polling && metricsQuery.error ? jsx(TinyControl, { label: 'RETRY', title: 'Retry telemetry query', onClick: retryTelemetry }) : null,
           jsx(TinyControl, { label: mode, title: 'Cycle color mode', onClick: cycleMode }),
           jsx(TinyControl, { label: pattern === 'STOCHASTIC' ? 'RANDOM' : pattern === 'CROSSWASH' ? 'CROSS' : pattern, title: 'Cycle idle fill pattern', onClick: cyclePattern })
         ]
@@ -861,6 +950,11 @@ function installBridge() {
   globalThis[key]?.dispose?.()
   let disposed = false, nameRequest = 0
   let gatewayState = host.state.gateway.get()
+  const resetRoster = () => {
+    terminalChildren.clear()
+    $mesh.set({ entities: [], eventCount: 0, lastEventAt: 0 })
+  }
+  resetRoster()
   const clearNames = () => {
     $identity.set({ ...$identity.get(), names: new Map() })
     mutate(relabelMains)
@@ -870,12 +964,13 @@ function installBridge() {
   const refreshNames = async () => {
     const generation = ++nameRequest
     const connectionId = currentConnection()
-    const profile = host.state.profile.get()
+    if (!connectionId) return
+    const profile = gatewayProfile().get()
     if (disposed || host.state.gateway.get() !== 'open' || typeof host.request !== 'function') return
     try {
       const result = await host.request('profiles.list', { include_sessions: false })
       if (disposed || generation !== nameRequest || connectionId !== currentConnection()
-        || profile !== host.state.profile.get() || host.state.gateway.get() !== 'open') return
+        || profile !== gatewayProfile().get() || host.state.gateway.get() !== 'open') return
       if (!Array.isArray(result?.profiles)) return
       const names = new Map()
       for (const row of result.profiles) {
@@ -909,6 +1004,26 @@ function installBridge() {
   ].filter(Boolean))
   const offs = [...focusAtoms].map(store => store.listen(syncFocus))
   const invalidateTelemetry = () => $telemetryEpoch.set($telemetryEpoch.get() + 1)
+  let sourceConnection = currentConnection()
+  const syncConnection = () => {
+    const next = currentConnection()
+    if (next === sourceConnection) return
+    sourceConnection = next
+    resetRoster()
+    clearNames()
+    invalidateTelemetry()
+    syncFocus()
+    refreshNames()
+  }
+  if (host.state.connectionId) offs.push(host.state.connectionId.listen(syncConnection))
+  if (host.state.focusedSessionOwner) {
+    let ownerConnection = host.state.focusedSessionOwner.get()?.connectionId
+    offs.push(host.state.focusedSessionOwner.listen(owner => {
+      if (sourceConnection !== currentConnection()) syncConnection()
+      else if (ownerConnection !== owner?.connectionId) invalidateTelemetry()
+      ownerConnection = owner?.connectionId
+    }))
+  }
   offs.push(host.state.gateway.listen(() => {
     invalidateTelemetry()
     const next = host.state.gateway.get()
@@ -917,25 +1032,13 @@ function installBridge() {
       refreshNames() // Also fences in-flight replies when the stream closes.
     }
     if (host.state.gateway.get() !== 'open') mutate(state => {
-      for (const entity of state.entities) {
-        if (!['active', 'waiting', 'queued'].includes(entity.status)) continue
-        entity.status = 'unknown'; entity.activity = 'idle'; entity.tool = ''; entity.pulse = 0
-        if (!entity.isMain) entity.expiresAt = Date.now() + RETAIN_DONE_MS
-      }
+      const now = Date.now()
+      state.entities.forEach(entity => markUnverified(entity, now))
     })
   }))
-  offs.push(host.state.profile.listen(() => {
-    invalidateTelemetry()
+  offs.push(host.state.profile.listen(invalidateTelemetry))
+  offs.push(gatewayProfile().listen(() => {
     if (!host.state.connectionId) clearNames()
-    refreshNames()
-  }))
-  if (host.state.connectionId) offs.push(host.state.connectionId.listen(() => {
-    // The event stream/REST route changed; never mix the previous machine in.
-    terminalChildren.clear()
-    $mesh.set({ entities: [], eventCount: 0, lastEventAt: 0 })
-    clearNames()
-    invalidateTelemetry()
-    syncFocus()
     refreshNames()
   }))
   invalidateTelemetry()
@@ -944,13 +1047,22 @@ function installBridge() {
     state.entities = state.entities.filter(entity => !entity.expiresAt || entity.expiresAt > now)
     state.entities.forEach(entity => {
       entity.pulse = Math.max(0.08, entity.pulse * 0.78)
-      if (entity.isMain && entity.status === 'done' && now - entity.lastSeen > 6000) {
+      if (entity.isMain && ['done', 'interrupted'].includes(entity.status) && now - entity.lastSeen > 6000) {
         entity.status = 'idle'; entity.activity = 'idle'
       }
     })
   }), 4000)
   const bridge = {
-    dispose() { disposed = true; nameRequest++; offEvents?.(); offs.forEach(off => off?.()); clearInterval(timer) }
+    dispose() {
+      if (disposed) return
+      disposed = true
+      labelDialog?.remove()
+      labelDialog = null
+      nameRequest++
+      offEvents?.()
+      offs.forEach(off => off?.())
+      clearInterval(timer)
+    }
   }
   globalThis[key] = bridge
   syncFocus()

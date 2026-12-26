@@ -2,6 +2,16 @@
 
 All notable changes to Blinkenbar will be recorded here. The format follows Keep a Changelog, and versions use Semantic Versioning.
 
+## [0.9.0-pre.4] - 2026-12-26
+
+### Fixed
+
+- Start hardware sampling on the first metrics request. Show unavailable CPU and disk rates as `--` until a full interval is measured, and preserve measured zero busy time.
+- Pause telemetry when focus is foreign or unresolved. Keep activity and labels tied to the gateway, even when connection IDs are missing.
+- Clear stale activity after disconnect, session reclamation, cancelled approvals and reload. Recognize interruptions and timeouts, preserve nested workers and ignore late progress.
+- Edit profile labels within the desktop without requiring a native prompt. Discard edits if the focused agent changes.
+- Read Display P3 theme channels correctly and tolerate malformed telemetry without stopping the canvas.
+
 ## [0.9.0-pre.3] - 2026-09-17
 
 ### Added

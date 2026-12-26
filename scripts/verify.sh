@@ -37,6 +37,8 @@ echo "== Metrics smoke test =="
 import asyncio
 from dashboard.plugin_api import metrics
 
+first = asyncio.run(metrics())
+assert first["errors"] == ["cpu", "io"]
 payload = asyncio.run(metrics())
 assert payload["ok"] is True
 assert payload["degraded"] is False
